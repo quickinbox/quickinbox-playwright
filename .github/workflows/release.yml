@@ -1,0 +1,140 @@
+name: Release
+
+# Publishes to npm when a version tag (like v0.1.0) is pushed. The tag must match the version
+# in package.json. A failed release can be run again from its page in the Actions tab
+# ("Re-run jobs").
+#
+# Only the last job can publish, and it runs no code of this repository or of its
+# dependencies: it publishes the very file that the job before it built and checked. The jobs
+# that install, build and test get no publishing rights.
+#
+# How npm lets this workflow publish:
+# - Make the repository public before pushing a tag: npm takes provenance only from a public
+#   repository.
+# - The first version: npm can trust a workflow only for a package that already exists, so
+#   that one is published with the NPM_TOKEN secret: a granular token with "Read and write
+#   (publish and stage)" for all packages (this one doesn't exist yet), "Bypass two-factor
+#   authentication" ticked (it is off by default, and without it the publish asks for a code),
+#   and an expiry of 7 days. Right after the version is out, delete the secret, revoke the
+#   token on npmjs.com (Access Tokens), and in the package's Settings, under Publishing access,
+#   choose "Require two-factor authentication and disallow tokens", then "Update Package
+#   Settings" (trusted publishing still works then).
+#   npm plans to stop such tokens from publishing on February 28, 2027 (it said January 2027
+#   before). If the first version isn't out by then, publish it by hand, signed in to npm with
+#   two-factor authentication: `npm publish quickinbox-playwright-<version>.tgz --access public`,
+#   with the tarball the pack job keeps for 7 days. This works on any computer, as package.json
+#   doesn't ask for provenance (npm can make it only in CI). That version has no provenance.
+# - From the second version on: npm's trusted publishing, with no token. Once, right before
+#   pushing the second version's tag, add a Trusted Publisher in the package's Settings on
+#   npmjs.com: GitHub Actions, organization "quickinbox", repository "quickinbox-playwright",
+#   workflow "release.yml", no environment, and under Allowed actions also allow `npm publish`:
+#   a new one allows only `npm stage publish`, which this workflow doesn't use, and one can't
+#   be changed later (delete it and add it again). Not sooner: one that hasn't published within
+#   2 days of being added expires: it stays listed, but can no longer publish or be changed, so
+#   delete it and add it again. Once it has published, it stays for every later version.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # The unit and package tests of the CI workflow, on every Node version, before anything is
+  # published. The live API tests and the demo are not run here (they send real emails): run the
+  # Live API workflow by hand, and see it pass, before pushing a tag.
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # Builds the package and checks the very tarball to publish.
+  pack:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      file: ${{ steps.check.outputs.file }}
+      dist-tag: ${{ steps.version.outputs.dist-tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: The tag matches package.json
+        id: version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+          # A version like 1.2.0-beta.1 goes out as "next", so `npm install` keeps giving the last stable one.
+          case "$version" in
+            *-*) echo "dist-tag=next" >> "$GITHUB_OUTPUT" ;;
+            *) echo "dist-tag=latest" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and type check
+        run: npm run typecheck
+      # The tests ran above on every Node version; this packs the build, installs the tarball in
+      # new projects and uses it, then keeps that tarball for the publish job.
+      - name: Pack, and check the tarball
+        id: check
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm run test:package -- --out "$RUNNER_TEMP/package"
+          file="quickinbox-playwright-$VERSION.tgz"
+          if [ ! -f "$RUNNER_TEMP/package/$file" ]; then
+            echo "::error::The package check did not leave $file"
+            exit 1
+          fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/${{ steps.check.outputs.file }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # For npm's trusted publishing, and to sign the provenance (where it was built, from which commit).
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: npm 11.5.1 or newer (needed for trusted publishing)
+        run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: package
+      - name: Publish with provenance
+        env:
+          # Set only for the first version (see the top of this file).
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          FILE: ${{ needs.pack.outputs.file }}
+          DIST_TAG: ${{ needs.pack.outputs.dist-tag }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$RUNNER_TEMP/token.npmrc"
+            export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/token.npmrc"
+          fi
+          # A stable version gets no --tag: npm then gives it "latest" itself, and refuses to move
+          # "latest" back to a lower version (a fix of an older line needs a tag of its own).
+          if [ "$DIST_TAG" = latest ]; then set --; else set -- --tag "$DIST_TAG"; fi
+          # The tarball's own scripts never run here: it was built and checked in the job before.
+          npm publish "./package/$FILE" --ignore-scripts --provenance --access public "$@"

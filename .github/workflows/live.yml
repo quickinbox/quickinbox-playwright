@@ -1,0 +1,74 @@
+name: Live API
+
+# Real tests against the QuickInbox API, with the test account's key (the QUICKINBOX_API_KEY
+# secret), and the demo signup in a browser. They send real emails, which count toward the
+# account's monthly sends, so they run once a week and by hand, not on every push. Run this
+# workflow by hand, and see it pass, before pushing a release tag.
+#
+# GitHub turns a scheduled workflow off after 60 days with no activity in a public repository:
+# turn it on again in the Actions tab ("Enable workflow"). This is a workflow of its own so that
+# this never turns off the CI runs of pushes and pull requests.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The unit and package tests of the CI workflow, on every Node version, first.
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  live:
+    name: Live API
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 30
+    # One live run at a time: they share the test account's inboxes and limits.
+    concurrency:
+      group: live-api
+      cancel-in-progress: false
+    env:
+      # Whether the secret is there. The key itself is given only to the steps that use it.
+      HAS_KEY: ${{ secrets.QUICKINBOX_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Tests in CI must reach the API itself, never a Cloudflare browser check. Without a key the
+      # API answers with its own JSON error, so this needs no secret.
+      - name: The QuickInbox API answers this runner itself
+        run: |
+          status="$(curl -sS -o body.json -D headers.txt -w '%{http_code}' https://quickinbox.net/api/business/namespaces)"
+          if grep -qi '^cf-mitigated:' headers.txt; then
+            echo "::error::Cloudflare asked this runner for a browser check (cf-mitigated) instead of letting it reach the API"
+            exit 1
+          fi
+          if [ "$status" != "401" ] || ! grep -q '"error"' body.json; then
+            echo "::error::Expected the API's own 401 JSON answer, got HTTP $status: $(head -c 300 body.json)"
+            exit 1
+          fi
+          echo "The API answered this runner with its own JSON (HTTP $status)."
+      - name: No QUICKINBOX_API_KEY secret
+        if: env.HAS_KEY != 'true'
+        run: echo "::notice::The live tests were skipped. Add a QUICKINBOX_API_KEY secret to run them."
+      - name: Live API tests
+        if: env.HAS_KEY == 'true'
+        env:
+          QUICKINBOX_API_KEY: ${{ secrets.QUICKINBOX_API_KEY }}
+        run: npm run test:integration
+      - name: Install Chromium
+        if: env.HAS_KEY == 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Demo signup in a browser
+        if: env.HAS_KEY == 'true'
+        env:
+          QUICKINBOX_API_KEY: ${{ secrets.QUICKINBOX_API_KEY }}
+        run: npm run demo
