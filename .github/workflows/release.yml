@@ -138,3 +138,12 @@ jobs:
           if [ "$DIST_TAG" = latest ]; then set --; else set -- --tag "$DIST_TAG"; fi
           # The tarball's own scripts never run here: it was built and checked in the job before.
           npm publish "./package/$FILE" --ignore-scripts --provenance --access public "$@"
+
+  # When anything above failed, the owner's phone is told at once.
+  alarm:
+    needs: [test, pack, publish]
+    if: failure()
+    uses: ./.github/workflows/alarm.yml
+    secrets:
+      ALARM_REPORT_TOKEN: ${{ secrets.ALARM_REPORT_TOKEN }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}

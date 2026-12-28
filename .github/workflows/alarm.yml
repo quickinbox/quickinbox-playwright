@@ -1,0 +1,63 @@
+name: Alarm
+
+# Tells the owner's phone that a run failed. The CI, Live API and Release workflows call this
+# as their last job, only when one of their jobs failed (CI only for pushes to main, not pull
+# requests). It runs no code of this repository: it only sends the run's name and link.
+#
+# It first asks quickinbox.net to raise an alarm (POST /api/alarm/report, with the
+# ALARM_REPORT_TOKEN secret, the same value as the Worker secret of that name). The site then
+# pushes it to the owner's phone with ntfy every minute, phones him after 5 minutes until he
+# acknowledges, and starts a Claude session on it. If the site can't be reached, it pushes
+# straight to ntfy (NTFY_TOPIC secret, the same topic the site uses), once.
+# With neither secret, it only writes a warning on the run's page.
+on:
+  workflow_call:
+    secrets:
+      ALARM_REPORT_TOKEN:
+        required: false
+      NTFY_TOPIC:
+        required: false
+
+permissions: {}
+
+jobs:
+  alarm:
+    name: Tell the owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Alarm on the owner's phone
+        env:
+          ALARM_REPORT_TOKEN: ${{ secrets.ALARM_REPORT_TOKEN }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WORKFLOW: ${{ github.workflow }}
+          REPO: ${{ github.event.repository.name }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          title="GitHub: ${WORKFLOW} failed (${REPO})"
+          detail="Run ${RUN_NUMBER} on ${REF}, started by ${EVENT}. Open the run to see which step failed."
+          key="$(printf '%s' "${REPO}-${WORKFLOW}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-')"
+          if [ -n "$ALARM_REPORT_TOKEN" ]; then
+            body="$(jq -n --arg title "$title" --arg detail "$detail" --arg link "$RUN_URL" --arg key "$key" \
+              '{title: $title, detail: $detail, link: $link, key: $key, source: "github", level: "call"}')"
+            for attempt in 1 2 3; do
+              if curl -fsS -m 20 -X POST https://quickinbox.net/api/alarm/report \
+                -H "authorization: Bearer ${ALARM_REPORT_TOKEN}" -H 'content-type: application/json' \
+                --data "$body" -o answer.json; then
+                echo "The site raised the alarm: $(head -c 200 answer.json)"
+                exit 0
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "::warning::quickinbox.net did not take the alarm; pushing straight to ntfy."
+          fi
+          if [ -n "$NTFY_TOPIC" ]; then
+            curl -fsS -m 20 -H "Title: ${title}" -H 'Priority: 5' -H 'Tags: rotating_light' -H "Click: ${RUN_URL}" \
+              -H "Actions: view, Open the run, ${RUN_URL}" --data "$detail" "https://ntfy.sh/${NTFY_TOPIC}" -o /dev/null
+            echo "Pushed straight to ntfy."
+            exit 0
+          fi
+          echo "::warning::No ALARM_REPORT_TOKEN or NTFY_TOPIC secret: nobody was told about this failure."
