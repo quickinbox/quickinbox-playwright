@@ -1599,7 +1599,10 @@ test.describe('time windows and clocks', () => {
       let stepped = false;
       const stepping = (async (input: string | URL | Request, init?: RequestInit) => {
         const response = await fetch(input, init);
-        if (!stepped && String(input).includes('/api/business/mail?') && performance.now() >= watchStart + 3000) {
+        // The check at the end of the watch: the only listing after 2.9 s (the first runs at once,
+        // and the poll interval is longer than the watch). Not "after 3 s": Node's timers can wake a
+        // millisecond or two early, and then that check starts, and can even answer, just before 3 s.
+        if (!stepped && String(input).includes('/api/business/mail?') && performance.now() >= watchStart + 2900) {
           stepped = true;
           stepClock(mock, 0, -900);
           // That last answer comes back a little later, as a slow one would.
