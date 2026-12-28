@@ -8,6 +8,12 @@ on:
   # The release and Live API workflows run the test job first: nothing is published, and no live
   # test runs, without the unit and package tests. The live tests are in live.yml.
   workflow_call:
+    # Only for the alarm job below, which runs only for pushes to main (never when called).
+    secrets:
+      ALARM_REPORT_TOKEN:
+        required: false
+      NTFY_TOPIC:
+        required: false
 
 permissions:
   contents: read
@@ -45,3 +51,13 @@ jobs:
       - run: npm test
       - name: Install the packed package in new projects and use it
         run: npm run test:package
+
+  # A failure on main tells the owner's phone at once. Not for pull requests, and not when the
+  # Live API or Release workflow runs these tests: those call the alarm themselves.
+  alarm:
+    needs: test
+    if: failure() && github.workflow == 'CI' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/alarm.yml
+    secrets:
+      ALARM_REPORT_TOKEN: ${{ secrets.ALARM_REPORT_TOKEN }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}

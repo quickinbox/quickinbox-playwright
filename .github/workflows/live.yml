@@ -72,3 +72,12 @@ jobs:
         env:
           QUICKINBOX_API_KEY: ${{ secrets.QUICKINBOX_API_KEY }}
         run: npm run demo
+
+  # When anything above failed (also the unit tests), the owner's phone is told at once.
+  alarm:
+    needs: [test, live]
+    if: failure()
+    uses: ./.github/workflows/alarm.yml
+    secrets:
+      ALARM_REPORT_TOKEN: ${{ secrets.ALARM_REPORT_TOKEN }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
